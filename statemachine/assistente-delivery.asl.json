@@ -1,0 +1,326 @@
+{
+  "Comment": "Assistente de Delivery com AWS Step Functions e Amazon Bedrock - classifica a mensagem do cliente, extrai dados do pedido, consulta/atualiza status no DynamoDB e gera respostas em linguagem natural via Bedrock.",
+  "StartAt": "ClassificarIntencao",
+  "States": {
+
+    "ClassificarIntencao": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock:invokeModel",
+      "Parameters": {
+        "ModelId": "${BedrockModelArn}",
+        "Body": {
+          "anthropic_version": "bedrock-2023-05-31",
+          "max_tokens": 200,
+          "temperature": 0,
+          "system": "Você é o módulo classificador de um assistente de delivery. Leia a mensagem do cliente e responda APENAS com um JSON, sem texto antes ou depois, no formato exato: {\"intencao\": \"X\"} onde X é uma das opções: NOVO_PEDIDO, STATUS_PEDIDO, CANCELAMENTO, RECLAMACAO.",
+          "messages": [
+            { "role": "user", "content.$": "$.mensagem" }
+          ]
+        }
+      },
+      "ResultSelector": {
+        "texto.$": "$.Body.content[0].text"
+      },
+      "ResultPath": "$.classificacao_raw",
+      "Retry": [
+        {
+          "ErrorEquals": ["Bedrock.ThrottlingException", "Bedrock.ServiceUnavailableException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "ParsearIntencao"
+    },
+
+    "ParsearIntencao": {
+      "Type": "Pass",
+      "Parameters": {
+        "intencao.$": "States.StringToJson($.classificacao_raw.texto).intencao"
+      },
+      "ResultPath": "$.classificacao",
+      "Next": "RotearIntencao"
+    },
+
+    "RotearIntencao": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.classificacao.intencao", "StringEquals": "NOVO_PEDIDO", "Next": "ExtrairDadosPedido" },
+        { "Variable": "$.classificacao.intencao", "StringEquals": "STATUS_PEDIDO", "Next": "ConsultarStatusPedido" },
+        { "Variable": "$.classificacao.intencao", "StringEquals": "CANCELAMENTO", "Next": "CancelarPedido" },
+        { "Variable": "$.classificacao.intencao", "StringEquals": "RECLAMACAO", "Next": "RegistrarReclamacao" }
+      ],
+      "Default": "IntencaoNaoReconhecida"
+    },
+
+    "IntencaoNaoReconhecida": {
+      "Type": "Pass",
+      "Parameters": {
+        "resposta_final": "Não consegui entender exatamente o que você precisa. Você quer fazer um pedido, consultar o status, cancelar ou registrar uma reclamação?"
+      },
+      "ResultPath": "$.saida",
+      "Next": "Sucesso"
+    },
+
+    "ExtrairDadosPedido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock:invokeModel",
+      "Parameters": {
+        "ModelId": "${BedrockModelArn}",
+        "Body": {
+          "anthropic_version": "bedrock-2023-05-31",
+          "max_tokens": 400,
+          "temperature": 0,
+          "system": "Extraia os dados do pedido a partir da mensagem do cliente. Responda APENAS com um JSON no formato exato: {\"itens\": [\"item 1\", \"item 2\"], \"endereco\": \"endereço completo ou null se não informado\", \"observacoes\": \"string ou null\"}. Não escreva nada além do JSON.",
+          "messages": [
+            { "role": "user", "content.$": "$.mensagem" }
+          ]
+        }
+      },
+      "ResultSelector": {
+        "texto.$": "$.Body.content[0].text"
+      },
+      "ResultPath": "$.extracao_raw",
+      "Next": "ParsearPedido"
+    },
+
+    "ParsearPedido": {
+      "Type": "Pass",
+      "Parameters": {
+        "dados.$": "States.StringToJson($.extracao_raw.texto)"
+      },
+      "ResultPath": "$.pedido_extraido",
+      "Next": "ValidarPedido"
+    },
+
+    "ValidarPedido": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            { "Variable": "$.pedido_extraido.dados.endereco", "IsPresent": true },
+            { "Variable": "$.pedido_extraido.dados.endereco", "IsNull": false }
+          ],
+          "Next": "GerarIdPedido"
+        }
+      ],
+      "Default": "SolicitarDadosFaltantes"
+    },
+
+    "SolicitarDadosFaltantes": {
+      "Type": "Pass",
+      "Parameters": {
+        "resposta_final": "Recebi o pedido, mas preciso do endereço completo de entrega para confirmar. Pode me informar?"
+      },
+      "ResultPath": "$.saida",
+      "Next": "Sucesso"
+    },
+
+    "GerarIdPedido": {
+      "Type": "Pass",
+      "Parameters": {
+        "pedido_id.$": "States.UUID()"
+      },
+      "ResultPath": "$.novo_pedido",
+      "Next": "SalvarPedido"
+    },
+
+    "SalvarPedido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${TabelaPedidos}",
+        "Item": {
+          "pedido_id": { "S.$": "$.novo_pedido.pedido_id" },
+          "cliente_id": { "S.$": "$.cliente_id" },
+          "itens": { "S.$": "States.JsonToString($.pedido_extraido.dados.itens)" },
+          "endereco": { "S.$": "$.pedido_extraido.dados.endereco" },
+          "status": { "S": "RECEBIDO" },
+          "criado_em": { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": "$.dynamo_result",
+      "Next": "GerarConfirmacaoPedido"
+    },
+
+    "GerarConfirmacaoPedido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock:invokeModel",
+      "Parameters": {
+        "ModelId": "${BedrockModelArn}",
+        "Body": {
+          "anthropic_version": "bedrock-2023-05-31",
+          "max_tokens": 300,
+          "temperature": 0.4,
+          "system": "Você é um assistente de delivery simpático. Gere uma mensagem curta confirmando o pedido para o cliente em português, mencionando os itens, o endereço e o número do pedido.",
+          "messages": [
+            {
+              "role": "user",
+              "content.$": "States.Format('Itens: {}. Endereço: {}. Número do pedido: {}.', States.JsonToString($.pedido_extraido.dados.itens), $.pedido_extraido.dados.endereco, $.novo_pedido.pedido_id)"
+            }
+          ]
+        }
+      },
+      "ResultSelector": {
+        "resposta_final.$": "$.Body.content[0].text"
+      },
+      "ResultPath": "$.saida",
+      "Next": "Sucesso"
+    },
+
+    "ConsultarStatusPedido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Parameters": {
+        "TableName": "${TabelaPedidos}",
+        "Key": {
+          "pedido_id": { "S.$": "$.pedido_id" }
+        }
+      },
+      "ResultPath": "$.pedido_atual",
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.erro", "Next": "PedidoNaoEncontrado" }
+      ],
+      "Next": "VerificarSeEncontrado"
+    },
+
+    "VerificarSeEncontrado": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.pedido_atual.Item", "IsPresent": true, "Next": "GerarRespostaStatus" }
+      ],
+      "Default": "PedidoNaoEncontrado"
+    },
+
+    "PedidoNaoEncontrado": {
+      "Type": "Pass",
+      "Parameters": {
+        "resposta_final": "Não encontrei nenhum pedido com esse número. Pode conferir e enviar novamente?"
+      },
+      "ResultPath": "$.saida",
+      "Next": "Sucesso"
+    },
+
+    "GerarRespostaStatus": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock:invokeModel",
+      "Parameters": {
+        "ModelId": "${BedrockModelArn}",
+        "Body": {
+          "anthropic_version": "bedrock-2023-05-31",
+          "max_tokens": 250,
+          "temperature": 0.4,
+          "system": "Você é um assistente de delivery. Gere uma mensagem curta e simpática em português informando o status atual do pedido ao cliente.",
+          "messages": [
+            {
+              "role": "user",
+              "content.$": "States.Format('Status atual do pedido {}: {}.', $.pedido_id, $.pedido_atual.Item.status.S)"
+            }
+          ]
+        }
+      },
+      "ResultSelector": {
+        "resposta_final.$": "$.Body.content[0].text"
+      },
+      "ResultPath": "$.saida",
+      "Next": "Sucesso"
+    },
+
+    "CancelarPedido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TabelaPedidos}",
+        "Key": {
+          "pedido_id": { "S.$": "$.pedido_id" }
+        },
+        "UpdateExpression": "SET #status = :novo_status",
+        "ExpressionAttributeNames": { "#status": "status" },
+        "ExpressionAttributeValues": { ":novo_status": { "S": "CANCELADO" } }
+      },
+      "ResultPath": "$.cancelamento_result",
+      "Next": "GerarConfirmacaoCancelamento"
+    },
+
+    "GerarConfirmacaoCancelamento": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock:invokeModel",
+      "Parameters": {
+        "ModelId": "${BedrockModelArn}",
+        "Body": {
+          "anthropic_version": "bedrock-2023-05-31",
+          "max_tokens": 250,
+          "temperature": 0.4,
+          "system": "Você é um assistente de delivery. Confirme em português, de forma breve e educada, que o pedido foi cancelado com sucesso.",
+          "messages": [
+            {
+              "role": "user",
+              "content.$": "States.Format('O pedido {} foi cancelado.', $.pedido_id)"
+            }
+          ]
+        }
+      },
+      "ResultSelector": {
+        "resposta_final.$": "$.Body.content[0].text"
+      },
+      "ResultPath": "$.saida",
+      "Next": "Sucesso"
+    },
+
+    "RegistrarReclamacao": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${TabelaReclamacoes}",
+        "Item": {
+          "reclamacao_id": { "S.$": "States.UUID()" },
+          "cliente_id": { "S.$": "$.cliente_id" },
+          "pedido_id": { "S.$": "$.pedido_id" },
+          "mensagem": { "S.$": "$.mensagem" },
+          "status": { "S": "ABERTA" },
+          "criado_em": { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": "$.reclamacao_result",
+      "Next": "NotificarAtendente"
+    },
+
+    "NotificarAtendente": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicoReclamacoesArn}",
+        "Message.$": "States.Format('Nova reclamação do cliente {} sobre o pedido {}: {}', $.cliente_id, $.pedido_id, $.mensagem)",
+        "Subject": "Nova reclamação recebida"
+      },
+      "ResultPath": "$.notificacao_result",
+      "Next": "GerarRespostaEmpatica"
+    },
+
+    "GerarRespostaEmpatica": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock:invokeModel",
+      "Parameters": {
+        "ModelId": "${BedrockModelArn}",
+        "Body": {
+          "anthropic_version": "bedrock-2023-05-31",
+          "max_tokens": 300,
+          "temperature": 0.5,
+          "system": "Você é um assistente de delivery. Responda à reclamação do cliente em português, com empatia, pedindo desculpas pelo transtorno e informando que um atendente humano entrará em contato em breve.",
+          "messages": [
+            { "role": "user", "content.$": "$.mensagem" }
+          ]
+        }
+      },
+      "ResultSelector": {
+        "resposta_final.$": "$.Body.content[0].text"
+      },
+      "ResultPath": "$.saida",
+      "Next": "Sucesso"
+    },
+
+    "Sucesso": {
+      "Type": "Succeed"
+    }
+  }
+}

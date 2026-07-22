@@ -1,0 +1,100 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Assistente de Delivery com AWS Step Functions e Amazon Bedrock.
+  Cria a máquina de estados, tabelas DynamoDB, tópico SNS e as
+  permissões IAM necessárias.
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-3-5-sonnet-20241022-v2:0
+    Description: Model ID do Bedrock habilitado na sua conta/região.
+  EmailAtendente:
+    Type: String
+    Description: E-mail que receberá notificações de reclamações via SNS.
+
+Resources:
+
+  TabelaPedidos:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Pedidos"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pedido_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pedido_id
+          KeyType: HASH
+
+  TabelaReclamacoes:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Reclamacoes"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: reclamacao_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: reclamacao_id
+          KeyType: HASH
+
+  TopicoReclamacoes:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-Reclamacoes"
+
+  InscricaoEmailAtendente:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref TopicoReclamacoes
+      Protocol: email
+      Endpoint: !Ref EmailAtendente
+
+  AssistenteDeliveryStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${AWS::StackName}-AssistenteDelivery"
+      DefinitionUri: statemachine/assistente-delivery.asl.json
+      DefinitionSubstitutions:
+        BedrockModelArn: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+        TabelaPedidos: !Ref TabelaPedidos
+        TabelaReclamacoes: !Ref TabelaReclamacoes
+        TopicoReclamacoesArn: !Ref TopicoReclamacoes
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TabelaPedidos
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TabelaReclamacoes
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt TopicoReclamacoes.TopicName
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt LogGroupStateMachine.Arn
+
+  LogGroupStateMachine:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/states/${AWS::StackName}-AssistenteDelivery"
+      RetentionInDays: 14
+
+Outputs:
+  StateMachineArn:
+    Description: ARN da máquina de estados do Assistente de Delivery
+    Value: !Ref AssistenteDeliveryStateMachine
+  TabelaPedidosNome:
+    Value: !Ref TabelaPedidos
+  TabelaReclamacoesNome:
+    Value: !Ref TabelaReclamacoes
+  TopicoReclamacoesArn:
+    Value: !Ref TopicoReclamacoes
